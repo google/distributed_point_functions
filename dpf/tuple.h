@@ -106,7 +106,10 @@ namespace dpf_internal {
 template <typename... T, std::size_t... I>
 constexpr Tuple<T...> add(const Tuple<T...>& lhs, const Tuple<T...>& rhs,
                           std::index_sequence<I...>) {
-  return Tuple<T...>{std::get<I>(lhs.value()) + std::get<I>(rhs.value())...};
+  return Tuple<T...>{
+      // Explicitly cast to T to avoid -Wc++11-narrowing errors for small
+      // integers promoted to int.
+      static_cast<T>(std::get<I>(lhs.value()) + std::get<I>(rhs.value()))...};
 }
 
 template <typename... T, std::size_t... I>

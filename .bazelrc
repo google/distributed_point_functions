@@ -1,1 +1,11 @@
-build --cxxopt=-std=c++17 --host_cxxopt=-std=c++17 --java_runtime_version=21
+# Compile with Clang on all platforms.
+build --action_env=CC=clang
+build --action_env=CXX=clang++
+build --repo_env=CC=clang
+build --repo_env=CXX=clang++
+
+build --cxxopt=-std=c++17 --host_cxxopt=-std=c++17
+
+# Use a hermetic Java 21 runtime instead of the host local_jdk.
+build --java_runtime_version=remotejdk_21
+build --tool_java_runtime_version=remotejdk_21

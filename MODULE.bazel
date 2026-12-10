@@ -12,63 +12,52 @@ bazel_dep(
 )
 bazel_dep(
     name = "rules_go",
-    version = "0.60.0",
+    version = "0.65.0",
     repo_name = "io_bazel_rules_go",
 )
 bazel_dep(
     name = "rules_cc",
-    version = "0.2.19",
+    version = "0.2.30",
 )
 bazel_dep(
     name = "protobuf",
-    version = "35.1",
+    version = "36.2",
     repo_name = "com_google_protobuf",
 )
 bazel_dep(
     name = "abseil-cpp",
-    version = "20260526.0",
+    version = "20260817.0",
     repo_name = "com_google_absl",
 )
 bazel_dep(
     name = "boringssl",
-    version = "0.20260813.0",
+    version = "0.20261208.0",
 )
 bazel_dep(
     name = "googletest",
-    version = "1.17.0.bcr.2",
+    version = "1.18.0.bcr.1",
     repo_name = "com_github_google_googletest",
 )
 bazel_dep(
     name = "google_benchmark",
-    version = "1.9.5",
+    version = "1.10.0",
     repo_name = "com_github_google_benchmark",
 )
 bazel_dep(
     name = "tink_cc",
-    version = "2.9.2",
+    version = "3.0.0",
 )
 bazel_dep(
     name = "highway",
-    version = "1.4.0",
+    version = "1.4.0.bcr.1",
 )
 bazel_dep(
     name = "gutil",
     version = "20260924.0",
 )
-
-# Riegeli (pinned past BCR's 20250822 snapshot for Bazel 9 compatibility).
-# https://github.com/google/riegeli
 bazel_dep(
     name = "riegeli",
-    version = "0.0.0",
-)
-archive_override(
-    module_name = "riegeli",
-    integrity = "sha256-DajoxHTXNvfBjnLJvX7hjJB6h4WNVD0sYROcaAC81hc=",
-    strip_prefix = "riegeli-4604c50c33b486bd7bd19abe2212175dca3a8c24",
-    urls = [
-        "https://github.com/google/riegeli/archive/4604c50c33b486bd7bd19abe2212175dca3a8c24.zip",
-    ],
+    version = "0.0.0-20261117-64d553d",
 )
 
 # SHELL for uint256.
