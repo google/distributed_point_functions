@@ -41,12 +41,14 @@ cc_library(
         "//dpf:distributed_point_function_cc_proto",
         "//dpf:status_macros",
         "//dpf/internal:maybe_deref_span",
+        "//dpf/internal:value_type_helpers",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
+        "@highway//:hwy",
     ],
 )
 
@@ -82,6 +84,7 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 

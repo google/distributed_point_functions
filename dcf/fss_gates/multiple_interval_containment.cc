@@ -14,6 +14,9 @@
 
 #include "dcf/fss_gates/multiple_interval_containment.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -24,12 +27,15 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "dcf/distributed_comparison_function.h"
 #include "dcf/fss_gates/multiple_interval_containment.pb.h"
 #include "dcf/fss_gates/prng/basic_rng.h"
 #include "dpf/distributed_point_function.pb.h"
 #include "dpf/internal/maybe_deref_span.h"
+#include "dpf/internal/value_type_helpers.h"
 #include "dpf/status_macros.h"
+#include "hwy/aligned_allocator.h"
 
 namespace distributed_point_functions {
 namespace fss_gates {
@@ -217,31 +223,79 @@ MultipleIntervalContainmentGate::BatchEval(
         "`keys` and `evaluations_points` must have the same size");
   }
 
+  const size_t num_keys = keys.size();
+  if (num_keys == 0) {
+    return std::vector<absl::uint128>();
+  }
+
+  const int num_intervals_int = mic_parameters_.intervals_size();
+  const size_t num_intervals = static_cast<size_t>(num_intervals_int);
+  const size_t max_evaluations =
+      std::min(std::numeric_limits<size_t>::max() / sizeof(absl::uint128),
+               static_cast<size_t>(std::numeric_limits<int>::max()));
+  const size_t effective_intervals = std::max<size_t>(num_intervals, 1);
+  if (effective_intervals > max_evaluations / num_keys) {
+    return absl::ResourceExhaustedError("Batch evaluation size exceeds limit");
+  }
+
   // Setting N = 2 ^ log_group_size
   absl::uint128 N = absl::uint128(1) << mic_parameters_.log_group_size();
 
   // Checking whether evaluation_points are all group elements
-  for (int i = 0; i < evaluation_points.size(); i++) {
+  for (size_t i = 0; i < evaluation_points.size(); i++) {
     if (evaluation_points[i] >= N) {
       return absl::InvalidArgumentError(
           "Masked input should be between 0 and 2^log_group_size");
     }
   }
 
-  int num_intervals = mic_parameters_.intervals_size();
+  // Validate all MicKey messages before evaluation.
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (!keys[i].has_dcfkey()) {
+      return absl::InvalidArgumentError("MicKey must contain a DcfKey");
+    }
+    if (keys[i].output_mask_share_size() != num_intervals_int) {
+      return absl::InvalidArgumentError(
+          "MicKey output_mask_share size must equal number of intervals");
+    }
+    for (int j = 0; j < num_intervals_int; ++j) {
+      DPF_ASSIGN_OR_RETURN(absl::uint128 z, dpf_internal::ValueIntegerToUint128(
+                                                keys[i].output_mask_share(j)));
+      if (z >= N) {
+        return absl::InvalidArgumentError(
+            "Output mask share should be between 0 and 2^log_group_size");
+      }
+    }
+  }
+
+  if (num_intervals == 0) {
+    // Still validate DcfKeys when there are 0 intervals.
+    std::vector<const DcfKey*> zero_interval_dcf_keys;
+    zero_interval_dcf_keys.reserve(num_keys);
+    for (size_t i = 0; i < num_keys; ++i) {
+      zero_interval_dcf_keys.push_back(&(keys[i].dcfkey()));
+    }
+    std::vector<absl::uint128> dummy_out(num_keys);
+    DPF_RETURN_IF_ERROR(dcf_->BatchEvaluate<absl::uint128>(
+        absl::MakeConstSpan(zero_interval_dcf_keys), evaluation_points,
+        absl::MakeSpan(dummy_out)));
+    return std::vector<absl::uint128>();
+  }
+
+  const size_t total_evaluations = num_keys * num_intervals;
+
   std::vector<absl::uint128> p(num_intervals), q(num_intervals),
-      q_prime(num_intervals), s_p(keys.size() * num_intervals),
-      s_q_prime(keys.size() * num_intervals);
-  auto x_p = hwy::AllocateAligned<absl::uint128>(keys.size() * num_intervals);
-  auto x_q_prime =
-      hwy::AllocateAligned<absl::uint128>(keys.size() * num_intervals);
+      q_prime(num_intervals), s_p(total_evaluations),
+      s_q_prime(total_evaluations);
+  auto x_p = hwy::AllocateAligned<absl::uint128>(total_evaluations);
+  auto x_q_prime = hwy::AllocateAligned<absl::uint128>(total_evaluations);
   if (x_p == nullptr || x_q_prime == nullptr) {
     return absl::ResourceExhaustedError("Memory allocation error");
   }
 
   // The following code is commented using their Line numbering in
   // https://eprint.iacr.org/2020/1392 Fig. 14 Eval procedure.
-  for (int i = 0; i < num_intervals; ++i) {
+  for (int i = 0; i < num_intervals_int; ++i) {
     // Line 2
     p[i] = absl::MakeUint128(
         mic_parameters_.intervals(i).lower_bound().value_uint128().high(),
@@ -256,11 +310,11 @@ MultipleIntervalContainmentGate::BatchEval(
   }
 
   std::vector<const DcfKey*> dcf_keys;
-  dcf_keys.reserve(keys.size() * num_intervals);
-  for (int i = 0; i < keys.size(); ++i) {
+  dcf_keys.reserve(total_evaluations);
+  for (size_t i = 0; i < num_keys; ++i) {
     const absl::uint128& x = evaluation_points[i];
-    for (int j = 0; j < num_intervals; ++j) {
-      int index = i * num_intervals + j;
+    for (size_t j = 0; j < num_intervals; ++j) {
+      size_t index = i * num_intervals + j;
       // Line 4
       x_p[index] = (x + N - 1 - p[j]) % N;
       x_q_prime[index] = (x + N - 1 - q_prime[j]) % N;
@@ -282,20 +336,20 @@ MultipleIntervalContainmentGate::BatchEval(
       absl::MakeSpan(s_q_prime)));
 
   std::vector<absl::uint128> res;
-  res.reserve(keys.size() * num_intervals);
-  for (int i = 0; i < keys.size(); ++i) {
+  res.reserve(total_evaluations);
+  for (size_t i = 0; i < num_keys; ++i) {
     const absl::uint128& x = evaluation_points[i];
     const MicKey& k = keys[i];
-    for (int j = 0; j < num_intervals; ++j) {
-      int index = i * num_intervals + j;
+    for (size_t j = 0; j < num_intervals; ++j) {
+      size_t index = i * num_intervals + j;
 
       s_p[index] = s_p[index] % N;
       s_q_prime[index] = s_q_prime[index] % N;
 
       // Line 7
-      absl::uint128 z =
-          absl::MakeUint128(k.output_mask_share(j).value_uint128().high(),
-                            k.output_mask_share(j).value_uint128().low());
+      DPF_ASSIGN_OR_RETURN(absl::uint128 z,
+                           dpf_internal::ValueIntegerToUint128(
+                               k.output_mask_share(static_cast<int>(j))));
       absl::uint128 y = (k.dcfkey().key().party()
                              ? ((x > p[j] ? 1 : 0) - (x > q_prime[j] ? 1 : 0))
                              : 0) -

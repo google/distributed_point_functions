@@ -14,8 +14,11 @@
 
 #include "dcf/fss_gates/multiple_interval_containment.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -27,6 +30,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "dcf/fss_gates/multiple_interval_containment.pb.h"
 #include "dcf/fss_gates/prng/basic_rng.h"
 #include "dpf/distributed_point_function.pb.h"
@@ -583,6 +587,209 @@ TEST(MICTest, BatchEvalIsSameAsRepeatedEval) {
   }
 
   EXPECT_THAT(evaluations, testing::ContainerEq(evaluations2));
+}
+
+TEST(MICTest, EvalFailsForTooFewOutputMaskShares) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  for (int i = 0; i < 3; ++i) {
+    Interval* interval = mic_parameters.add_intervals();
+    interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+    interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  }
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+  MicKey valid_k0, valid_k1;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(valid_k0, valid_k1),
+                           mic_gate->Gen(/*r_in=*/7, /*r_out=*/{11, 13, 17}));
+
+  // Empty output_mask_share list.
+  MicKey empty_shares = valid_k0;
+  empty_shares.clear_output_mask_share();
+  EXPECT_THAT(
+      mic_gate->Eval(empty_shares, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "MicKey output_mask_share size must equal number of intervals"));
+
+  // Fewer output_mask_share entries than configured intervals.
+  MicKey short_shares = valid_k0;
+  short_shares.mutable_output_mask_share()->RemoveLast();
+  EXPECT_THAT(
+      mic_gate->Eval(short_shares, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "MicKey output_mask_share size must equal number of intervals"));
+
+  // BatchEval rejects a batch if any key has too few output_mask_share entries.
+  std::vector<MicKey> batch_keys = {valid_k0, short_shares};
+  std::vector<absl::uint128> eval_points = {0, 1};
+  EXPECT_THAT(
+      mic_gate->BatchEval(batch_keys, eval_points),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "MicKey output_mask_share size must equal number of intervals"));
+}
+
+TEST(MICTest, EvalFailsForTooManyOutputMaskShares) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  for (int i = 0; i < 2; ++i) {
+    Interval* interval = mic_parameters.add_intervals();
+    interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+    interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  }
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+  MicKey valid_k0, valid_k1;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(valid_k0, valid_k1),
+                           mic_gate->Gen(/*r_in=*/7, /*r_out=*/{11, 13}));
+
+  MicKey extra_shares = valid_k0;
+  extra_shares.add_output_mask_share()->mutable_value_uint128()->set_low(0);
+  EXPECT_THAT(
+      mic_gate->Eval(extra_shares, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "MicKey output_mask_share size must equal number of intervals"));
+}
+
+TEST(MICTest, EvalFailsForMissingDcfKey) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  Interval* interval = mic_parameters.add_intervals();
+  interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+  interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+  MicKey valid_k0, valid_k1;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(valid_k0, valid_k1),
+                           mic_gate->Gen(/*r_in=*/7, /*r_out=*/{11}));
+
+  MicKey missing_dcf = valid_k0;
+  missing_dcf.clear_dcfkey();
+  EXPECT_THAT(mic_gate->Eval(missing_dcf, 0),
+              dpf_internal::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     "MicKey must contain a DcfKey"));
+}
+
+TEST(MICTest, EvalFailsForInvalidOutputMaskShareValue) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  for (int i = 0; i < 2; ++i) {
+    Interval* interval = mic_parameters.add_intervals();
+    interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+    interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  }
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+  MicKey valid_k0, valid_k1;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(valid_k0, valid_k1),
+                           mic_gate->Gen(/*r_in=*/7, /*r_out=*/{11, 13}));
+
+  // Unset Value::Integer oneof in output_mask_share.
+  MicKey unset_share = valid_k0;
+  unset_share.mutable_output_mask_share(0)->Clear();
+  EXPECT_THAT(mic_gate->Eval(unset_share, 0),
+              dpf_internal::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Output mask share outside the group [0, 2^log_group_size) as uint64.
+  MicKey share_outside_group_uint64 = valid_k0;
+  share_outside_group_uint64.mutable_output_mask_share(0)->set_value_uint64(
+      uint64_t{1} << 16);
+  EXPECT_THAT(
+      mic_gate->Eval(share_outside_group_uint64, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "Output mask share should be between 0 and 2^log_group_size"));
+
+  // Output mask share outside the group [0, 2^log_group_size) as uint128.
+  MicKey share_outside_group_uint128 = valid_k0;
+  share_outside_group_uint128.mutable_output_mask_share(1)
+      ->mutable_value_uint128()
+      ->set_low(uint64_t{1} << 16);
+  EXPECT_THAT(
+      mic_gate->Eval(share_outside_group_uint128, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "Output mask share should be between 0 and 2^log_group_size"));
+}
+
+TEST(MICTest, BatchEvalSucceedsForEmptyInput) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  Interval* interval = mic_parameters.add_intervals();
+  interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+  interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto empty_res, mic_gate->BatchEval(absl::Span<const MicKey>(),
+                                          absl::Span<const absl::uint128>()));
+  EXPECT_TRUE(empty_res.empty());
+}
+
+TEST(MICTest, BatchEvalHandlesZeroIntervals) {
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+
+  MicKey valid_k0, valid_k1;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(valid_k0, valid_k1),
+                           mic_gate->Gen(/*r_in=*/7, /*r_out=*/{}));
+
+  DPF_ASSERT_OK_AND_ASSIGN(auto res, mic_gate->Eval(valid_k0, 0));
+  EXPECT_TRUE(res.empty());
+
+  // Missing dcfkey is rejected even with zero intervals.
+  MicKey missing_dcf = valid_k0;
+  missing_dcf.clear_dcfkey();
+  EXPECT_THAT(mic_gate->Eval(missing_dcf, 0),
+              dpf_internal::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     "MicKey must contain a DcfKey"));
+
+  // Invalid dcfkey is rejected even with zero intervals.
+  MicKey invalid_dcf = valid_k0;
+  invalid_dcf.mutable_dcfkey()->Clear();
+  EXPECT_THAT(mic_gate->Eval(invalid_dcf, 0),
+              dpf_internal::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Non-empty output_mask_share is rejected when zero intervals are configured.
+  MicKey extra_share = valid_k0;
+  extra_share.add_output_mask_share()->mutable_value_uint128()->set_low(0);
+  EXPECT_THAT(
+      mic_gate->Eval(extra_share, 0),
+      dpf_internal::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          "MicKey output_mask_share size must equal number of intervals"));
+}
+
+TEST(MICTest, BatchEvalFailsWhenBatchSizeExceedsLimit) {
+  constexpr int kNumIntervals = 1 << 14;
+  const size_t max_evaluations =
+      std::min(std::numeric_limits<size_t>::max() / sizeof(absl::uint128),
+               static_cast<size_t>(std::numeric_limits<int>::max()));
+  const size_t num_keys = (max_evaluations / kNumIntervals) + 1;
+
+  MicParameters mic_parameters;
+  mic_parameters.set_log_group_size(16);
+  for (int i = 0; i < kNumIntervals; ++i) {
+    Interval* interval = mic_parameters.add_intervals();
+    interval->mutable_lower_bound()->mutable_value_uint128()->set_low(5);
+    interval->mutable_upper_bound()->mutable_value_uint128()->set_low(10);
+  }
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto mic_gate, MultipleIntervalContainmentGate::Create(mic_parameters));
+
+  // Repeat a single MicKey pointer to verify O(1) rejection compactly.
+  MicKey key;
+  std::vector<const MicKey*> key_ptrs(num_keys, &key);
+  std::vector<absl::uint128> eval_points(num_keys, 0);
+  EXPECT_THAT(mic_gate->BatchEval(key_ptrs, eval_points),
+              dpf_internal::StatusIs(absl::StatusCode::kResourceExhausted,
+                                     "Batch evaluation size exceeds limit"));
 }
 
 }  // namespace
