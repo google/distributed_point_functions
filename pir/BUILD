@@ -565,6 +565,7 @@ cc_test(
         ":simple_hashing_sparse_dpf_pir_server",
         "//dpf/internal:status_matchers",
         "//pir/hashing:hash_family_config_cc_proto",
+        "//pir/prng:aes_128_ctr_seeded_prng",
         "//pir/testing:encrypt_decrypt",
         "//pir/testing:mock_pir_database",
         "@com_github_google_googletest//:gtest_main",

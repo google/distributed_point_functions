@@ -14,6 +14,7 @@
 
 #include "pir/simple_hashing_sparse_dpf_pir_client.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -42,16 +43,11 @@ namespace distributed_point_functions {
 
 namespace {
 
-// Helper function that checks whether `input` is equal to `prefix` padded with
-// zero bytes.
-bool IsPrefixPaddedWithZeros(absl::string_view input,
-                             absl::string_view prefix) {
-  for (int i = 0; i < input.size(); ++i) {
-    if (i < prefix.size()) {
-      if (input[i] != prefix[i]) return false;
-    } else {
-      if (input[i] != '\0') return false;
-    }
+// Helper function that checks whether all bytes in `input` starting at
+// `start_offset` are zero.
+bool AreRemainingBytesZero(absl::string_view input, size_t start_offset) {
+  for (size_t i = start_offset; i < input.size(); ++i) {
+    if (input[i] != '\0') return false;
   }
   return true;
 }
@@ -190,18 +186,37 @@ SimpleHashingSparseDpfPirClient::HandleResponse(
       wrapped_client_->HandleResponse(pir_response, wrapped_client_state));
   std::vector<absl::optional<std::string>> result(raw_responses.size(),
                                                   absl::nullopt);
-  for (int i = 0; i < result.size(); ++i) {
+  for (size_t i = 0; i < result.size(); ++i) {
+    if (raw_responses[i].size() >
+        static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return absl::InvalidArgumentError("Response bucket is too large");
+    }
     // We need to use a CodedInputStream here to handle the null bytes at the
     // end of the string.
     HashedPirDatabaseBucket bucket;
     ::google::protobuf::io::CodedInputStream coded_stream(
         reinterpret_cast<const uint8_t*>(raw_responses[i].data()),
-        raw_responses[i].size());
-    bucket.ParseFromCodedStream(&coded_stream);
+        static_cast<int>(raw_responses[i].size()));
+    coded_stream.SetRecursionLimit(16);
+    if (!bucket.ParseFromCodedStream(&coded_stream) ||
+        (!coded_stream.ConsumedEntireMessage() &&
+         !coded_stream.LastTagWas(0)) ||
+        coded_stream.CurrentPosition() < 0 ||
+        !AreRemainingBytesZero(
+            raw_responses[i],
+            static_cast<size_t>(coded_stream.CurrentPosition()))) {
+      return absl::InvalidArgumentError(
+          "Failed to parse HashedPirDatabaseBucket from response");
+    }
+    if (bucket.values_size() != bucket.keys_size()) {
+      return absl::InvalidArgumentError(
+          "Parsed HashedPirDatabaseBucket has mismatched keys and values "
+          "sizes");
+    }
     absl::string_view query =
         request_client_state
             .simple_hashing_sparse_dpf_pir_request_client_state()
-            .query_strings(i);
+            .query_strings(static_cast<int>(i));
     for (int j = 0; j < bucket.keys_size(); ++j) {
       if (bucket.keys(j) == query) {
         result[i] = bucket.values(j);

@@ -14,7 +14,9 @@
 
 #include "pir/simple_hashing_sparse_dpf_pir_client.h"
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -29,6 +31,7 @@
 #include "gtest/gtest.h"
 #include "pir/hashing/hash_family_config.pb.h"
 #include "pir/private_information_retrieval.pb.h"
+#include "pir/prng/aes_128_ctr_seeded_prng.h"
 #include "pir/simple_hashed_dpf_pir_database.h"
 #include "pir/simple_hashing_sparse_dpf_pir_server.h"
 #include "pir/testing/encrypt_decrypt.h"
@@ -44,6 +47,8 @@ inline constexpr absl::string_view kTestHashFamilySeed = "kTestHashFamilySeed";
 
 using dpf_internal::IsOkAndHolds;
 using dpf_internal::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::Eq;
 using ::testing::HasSubstr;
 using ::testing::NotNull;
 using ::testing::Optional;
@@ -240,6 +245,181 @@ TEST_F(SimpleHashingSparseDpfPirClientTest,
   EXPECT_THAT(result[0], Optional(StartsWith(values_[1])));
   EXPECT_EQ(result[1], absl::nullopt);
   EXPECT_THAT(result[2], Optional(StartsWith(values_[42])));
+}
+
+absl::StatusOr<PirResponse> MakeMaskedResponseForRawBuckets(
+    const PirRequestClientState& client_state,
+    const std::vector<std::string>& raw_buckets) {
+  auto prng = Aes128CtrSeededPrng::Create(
+      client_state.simple_hashing_sparse_dpf_pir_request_client_state()
+          .one_time_pad_seed());
+  if (!prng.ok()) {
+    return prng.status();
+  }
+  PirResponse response;
+  for (const std::string& raw_bucket : raw_buckets) {
+    std::string masked = raw_bucket;
+    std::string otp = (*prng)->GetRandomBytes(masked.size());
+    for (size_t i = 0; i < masked.size(); ++i) {
+      masked[i] ^= otp[i];
+    }
+    response.mutable_dpf_pir_response()->add_masked_response(std::move(masked));
+  }
+  return response;
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       FailsIfBucketHasMoreKeysThanValues) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  // Include the queried key at an index >= values_size().
+  HashedPirDatabaseBucket bucket;
+  bucket.add_keys("Other Key");
+  bucket.add_keys("Key 1");
+  bucket.add_values("Other Value");
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response,
+                           MakeMaskedResponseForRawBuckets(
+                               client_state, {bucket.SerializeAsString()}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("mismatched keys and values")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       FailsIfBucketHasFewerKeysThanValues) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  HashedPirDatabaseBucket bucket;
+  bucket.add_keys("Key 1");
+  bucket.add_values("Value 1");
+  bucket.add_values("Extra Value");
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response,
+                           MakeMaskedResponseForRawBuckets(
+                               client_state, {bucket.SerializeAsString()}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("mismatched keys and values")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest, FailsIfBucketWireFormatIsInvalid) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  // Truncated length-delimited field 1 (\x0a followed by EOF).
+  DPF_ASSERT_OK_AND_ASSIGN(
+      PirResponse response,
+      MakeMaskedResponseForRawBuckets(client_state, {std::string("\x0a", 1)}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Failed to parse HashedPirDatabaseBucket")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       FailsIfBucketEndsWithUnexpectedTag) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  // Wire tag 0x0c (field 1, END_GROUP) followed by zero padding.
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response,
+                           MakeMaskedResponseForRawBuckets(
+                               client_state, {std::string("\x0c\x00\x00", 3)}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Failed to parse HashedPirDatabaseBucket")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       FailsIfBucketHasNonZeroTrailingBytes) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  HashedPirDatabaseBucket bucket;
+  bucket.add_keys("Key 1");
+  bucket.add_values("Value 1");
+  std::string raw = bucket.SerializeAsString();
+  raw.push_back('\0');
+  raw.push_back('\x01');
+  DPF_ASSERT_OK_AND_ASSIGN(
+      PirResponse response,
+      MakeMaskedResponseForRawBuckets(client_state, {raw}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Failed to parse HashedPirDatabaseBucket")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       FailsIfBucketExceedsRecursionLimit) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(std::tie(request, client_state),
+                           client_->CreateRequest({"Key 1"}));
+
+  // Unknown field 15 START_GROUP (0x7b) / END_GROUP (0x7c) nested within the
+  // CodedInputStream recursion limit of 16 parses cleanly.
+  std::string shallow_groups = std::string(8, '\x7b') + std::string(8, '\x7c');
+  DPF_ASSERT_OK_AND_ASSIGN(
+      PirResponse shallow_response,
+      MakeMaskedResponseForRawBuckets(client_state, {shallow_groups}));
+  EXPECT_THAT(client_->HandleResponse(shallow_response, client_state),
+              IsOkAndHolds(ElementsAre(std::nullopt)));
+
+  // Depth 20 exceeds the recursion limit of 16 while staying below the default
+  // limit of 100.
+  std::string deep_groups = std::string(20, '\x7b') + std::string(20, '\x7c');
+  DPF_ASSERT_OK_AND_ASSIGN(
+      PirResponse deep_response,
+      MakeMaskedResponseForRawBuckets(client_state, {deep_groups}));
+
+  EXPECT_THAT(client_->HandleResponse(deep_response, client_state),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Failed to parse HashedPirDatabaseBucket")));
+}
+
+TEST_F(SimpleHashingSparseDpfPirClientTest,
+       SucceedsForZeroPaddedAndEmptyBuckets) {
+  PirRequest request;
+  PirRequestClientState client_state;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(request, client_state),
+      client_->CreateRequest({"Key 1", "Key 2", "Missing Key"}));
+
+  HashedPirDatabaseBucket exact_bucket;
+  exact_bucket.add_keys("Key 1");
+  exact_bucket.add_values("Value 1");
+
+  HashedPirDatabaseBucket padded_bucket;
+  padded_bucket.add_keys("Key 2");
+  padded_bucket.add_values("Value 2");
+  std::string padded_raw = padded_bucket.SerializeAsString();
+  padded_raw.append(8, '\0');
+
+  std::string empty_raw(8, '\0');
+
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response,
+                           MakeMaskedResponseForRawBuckets(
+                               client_state, {exact_bucket.SerializeAsString(),
+                                              padded_raw, empty_raw}));
+
+  EXPECT_THAT(client_->HandleResponse(response, client_state),
+              IsOkAndHolds(ElementsAre(Optional(Eq("Value 1")),
+                                       Optional(Eq("Value 2")), std::nullopt)));
 }
 
 }  // namespace
