@@ -142,6 +142,23 @@ TEST_F(DpfPirServerTest, MakeHelperSucceeds) {
   EXPECT_EQ(this->role(), Role::kHelper);
 }
 
+TEST_F(DpfPirServerTest, SetMaxKeysPerRequestValidatesPositiveLimit) {
+  EXPECT_EQ(this->max_keys_per_request(),
+            DpfPirServer::kDefaultMaxKeysPerRequest);
+  EXPECT_THAT(this->set_max_keys_per_request(0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+  EXPECT_EQ(this->max_keys_per_request(),
+            DpfPirServer::kDefaultMaxKeysPerRequest);
+  EXPECT_THAT(this->set_max_keys_per_request(-5),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+  EXPECT_EQ(this->max_keys_per_request(),
+            DpfPirServer::kDefaultMaxKeysPerRequest);
+  DPF_EXPECT_OK(this->set_max_keys_per_request(16));
+  EXPECT_EQ(this->max_keys_per_request(), 16);
+}
+
 class DpfPirLeaderTest : public DpfPirServerTest {
  protected:
   void SetUp() override {
@@ -223,6 +240,94 @@ TEST_F(DpfPirLeaderTest, HandleRequestFailsIfEncryptedHelperRequestMissing) {
   EXPECT_THAT(this->HandleRequest(request),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("encrypted_helper_request")));
+}
+
+TEST_F(DpfPirLeaderTest, HandleRequestFailsIfPlainRequestIsEmpty) {
+  bool sender_called = false;
+  SetSender([&sender_called](const PirRequest& helper_request,
+                             absl::AnyInvocable<void()> while_waiting)
+                -> absl::StatusOr<PirResponse> {
+    sender_called = true;
+    return absl::InternalError("sender should not be called");
+  });
+  PirRequest request;
+  request.mutable_dpf_pir_request()
+      ->mutable_leader_request()
+      ->mutable_plain_request();
+  request.mutable_dpf_pir_request()
+      ->mutable_leader_request()
+      ->mutable_encrypted_helper_request();
+
+  EXPECT_THAT(
+      this->HandleRequest(request),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dpf_key")));
+  EXPECT_FALSE(sender_called);
+}
+
+TEST_F(DpfPirLeaderTest, HandleRequestSucceedsAtDefaultMaxKeysPerRequest) {
+  std::vector<int> indices(DpfPirServer::kDefaultMaxKeysPerRequest, 23);
+  SetIndices(indices);
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      *(request.mutable_dpf_pir_request()->mutable_leader_request()),
+      request_generator_->CreateDpfPirLeaderRequest(indices));
+
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response, this->HandleRequest(request));
+  EXPECT_EQ(response.dpf_pir_response().masked_response_size(),
+            DpfPirServer::kDefaultMaxKeysPerRequest);
+}
+
+TEST_F(DpfPirLeaderTest,
+       HandleRequestFailsWhenDefaultMaxKeysPerRequestExceeded) {
+  bool sender_called = false;
+  SetSender([&sender_called](const PirRequest& helper_request,
+                             absl::AnyInvocable<void()> while_waiting)
+                -> absl::StatusOr<PirResponse> {
+    sender_called = true;
+    return absl::InternalError("sender should not be called");
+  });
+  std::vector<int> indices(DpfPirServer::kDefaultMaxKeysPerRequest + 1, 23);
+  SetIndices(indices);
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      *(request.mutable_dpf_pir_request()->mutable_leader_request()),
+      request_generator_->CreateDpfPirLeaderRequest(indices));
+
+  EXPECT_THAT(this->HandleRequest(request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+  EXPECT_FALSE(sender_called);
+}
+
+TEST_F(DpfPirLeaderTest, HandleRequestEnforcesCustomMaxKeysPerRequest) {
+  DPF_ASSERT_OK(this->set_max_keys_per_request(2));
+
+  std::vector<int> allowed_indices{23, 24};
+  SetIndices(allowed_indices);
+  PirRequest allowed_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      *(allowed_request.mutable_dpf_pir_request()->mutable_leader_request()),
+      request_generator_->CreateDpfPirLeaderRequest(allowed_indices));
+  DPF_EXPECT_OK(this->HandleRequest(allowed_request));
+
+  bool sender_called = false;
+  SetSender([&sender_called](const PirRequest& helper_request,
+                             absl::AnyInvocable<void()> while_waiting)
+                -> absl::StatusOr<PirResponse> {
+    sender_called = true;
+    return absl::InternalError("sender should not be called");
+  });
+  std::vector<int> excess_indices{23, 24, 25};
+  SetIndices(excess_indices);
+  PirRequest excess_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      *(excess_request.mutable_dpf_pir_request()->mutable_leader_request()),
+      request_generator_->CreateDpfPirLeaderRequest(excess_indices));
+
+  EXPECT_THAT(this->HandleRequest(excess_request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+  EXPECT_FALSE(sender_called);
 }
 
 TEST_F(DpfPirLeaderTest, HandleRequestFailsIfProcessPlainRequestNotCalled) {
@@ -394,6 +499,143 @@ TEST_F(DpfPirHelperTest,
   EXPECT_THAT(
       this->HandleRequest(request),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("HelperRequest")));
+}
+
+TEST_F(DpfPirHelperTest, HandleRequestFailsWhenInnerPlainRequestIsMissing) {
+  DpfPirRequest::HelperRequest inner_request;
+  DPF_ASSERT_OK_AND_ASSIGN(std::string otp_seed,
+                           Aes128CtrSeededPrng::GenerateSeed());
+  inner_request.set_one_time_pad_seed(otp_seed);
+  DPF_ASSERT_OK_AND_ASSIGN(auto encrypter,
+                           pir_testing::CreateFakeHybridEncrypt());
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(inner_request.SerializeAsString(),
+                                              kEncryptionContextInfo));
+
+  EXPECT_THAT(
+      this->HandleRequest(request),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("plain_request")));
+}
+
+TEST_F(DpfPirHelperTest, HandleRequestFailsWhenInnerPlainRequestIsEmpty) {
+  DpfPirRequest::HelperRequest inner_request;
+  inner_request.mutable_plain_request();
+  DPF_ASSERT_OK_AND_ASSIGN(std::string otp_seed,
+                           Aes128CtrSeededPrng::GenerateSeed());
+  inner_request.set_one_time_pad_seed(otp_seed);
+  DPF_ASSERT_OK_AND_ASSIGN(auto encrypter,
+                           pir_testing::CreateFakeHybridEncrypt());
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(inner_request.SerializeAsString(),
+                                              kEncryptionContextInfo));
+
+  EXPECT_THAT(
+      this->HandleRequest(request),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dpf_key")));
+}
+
+TEST_F(DpfPirHelperTest, HandleRequestSucceedsAtDefaultMaxKeysPerRequest) {
+  DPF_ASSERT_OK_AND_ASSIGN(auto request_generator,
+                           pir_testing::RequestGenerator::Create(
+                               kTestDatabaseElements, kEncryptionContextInfo));
+  std::vector<int> indices(DpfPirServer::kDefaultMaxKeysPerRequest, 23);
+  SetIndices(indices);
+  DpfPirRequest::HelperRequest inner_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*(inner_request.mutable_plain_request()), std::ignore),
+      request_generator->CreateDpfPirPlainRequests(indices));
+  DPF_ASSERT_OK_AND_ASSIGN(std::string otp_seed,
+                           Aes128CtrSeededPrng::GenerateSeed());
+  inner_request.set_one_time_pad_seed(otp_seed);
+  DPF_ASSERT_OK_AND_ASSIGN(auto encrypter,
+                           pir_testing::CreateFakeHybridEncrypt());
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(inner_request.SerializeAsString(),
+                                              kEncryptionContextInfo));
+
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response, this->HandleRequest(request));
+  EXPECT_EQ(response.dpf_pir_response().masked_response_size(),
+            DpfPirServer::kDefaultMaxKeysPerRequest);
+}
+
+TEST_F(DpfPirHelperTest,
+       HandleRequestFailsWhenDefaultMaxKeysPerRequestExceeded) {
+  DPF_ASSERT_OK_AND_ASSIGN(auto request_generator,
+                           pir_testing::RequestGenerator::Create(
+                               kTestDatabaseElements, kEncryptionContextInfo));
+  std::vector<int> indices(DpfPirServer::kDefaultMaxKeysPerRequest + 1, 23);
+  SetIndices(indices);
+  DpfPirRequest::HelperRequest inner_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*(inner_request.mutable_plain_request()), std::ignore),
+      request_generator->CreateDpfPirPlainRequests(indices));
+  DPF_ASSERT_OK_AND_ASSIGN(std::string otp_seed,
+                           Aes128CtrSeededPrng::GenerateSeed());
+  inner_request.set_one_time_pad_seed(otp_seed);
+  DPF_ASSERT_OK_AND_ASSIGN(auto encrypter,
+                           pir_testing::CreateFakeHybridEncrypt());
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(inner_request.SerializeAsString(),
+                                              kEncryptionContextInfo));
+
+  EXPECT_THAT(this->HandleRequest(request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+}
+
+TEST_F(DpfPirHelperTest, HandleRequestEnforcesCustomMaxKeysPerRequest) {
+  DPF_ASSERT_OK_AND_ASSIGN(auto request_generator,
+                           pir_testing::RequestGenerator::Create(
+                               kTestDatabaseElements, kEncryptionContextInfo));
+  DPF_ASSERT_OK_AND_ASSIGN(std::string otp_seed,
+                           Aes128CtrSeededPrng::GenerateSeed());
+  DPF_ASSERT_OK_AND_ASSIGN(auto encrypter,
+                           pir_testing::CreateFakeHybridEncrypt());
+  DPF_ASSERT_OK(this->set_max_keys_per_request(1));
+
+  std::vector<int> allowed_indices{23};
+  SetIndices(allowed_indices);
+  DpfPirRequest::HelperRequest allowed_inner;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*(allowed_inner.mutable_plain_request()), std::ignore),
+      request_generator->CreateDpfPirPlainRequests(allowed_indices));
+  allowed_inner.set_one_time_pad_seed(otp_seed);
+  PirRequest allowed_request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(allowed_request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(allowed_inner.SerializeAsString(),
+                                              kEncryptionContextInfo));
+  DPF_EXPECT_OK(this->HandleRequest(allowed_request));
+
+  std::vector<int> excess_indices{23, 24};
+  SetIndices(excess_indices);
+  DpfPirRequest::HelperRequest excess_inner;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*(excess_inner.mutable_plain_request()), std::ignore),
+      request_generator->CreateDpfPirPlainRequests(excess_indices));
+  excess_inner.set_one_time_pad_seed(otp_seed);
+  PirRequest excess_request;
+  DPF_ASSERT_OK_AND_ASSIGN(*(excess_request.mutable_dpf_pir_request()
+                                 ->mutable_encrypted_helper_request()
+                                 ->mutable_encrypted_request()),
+                           encrypter->Encrypt(excess_inner.SerializeAsString(),
+                                              kEncryptionContextInfo));
+  EXPECT_THAT(this->HandleRequest(excess_request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
 }
 
 TEST_F(DpfPirHelperTest, HandleRequestSucceeds) {

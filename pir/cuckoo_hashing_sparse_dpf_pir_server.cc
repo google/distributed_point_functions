@@ -26,6 +26,7 @@
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "dpf/distributed_point_function.pb.h"
 #include "dpf/status_macros.h"
 #include "openssl/rand.h"
@@ -154,6 +155,11 @@ absl::StatusOr<PirResponse> CuckooHashingSparseDpfPirServer::HandlePlainRequest(
       request.dpf_pir_request().plain_request();
   if (plain_request.dpf_key_size() == 0) {
     return absl::InvalidArgumentError("`dpf_key` must not be empty");
+  }
+  if (plain_request.dpf_key_size() > max_keys_per_request()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`dpf_key` size (", plain_request.dpf_key_size(),
+        ") exceeds `max_keys_per_request` (", max_keys_per_request(), ")"));
   }
   if (plain_request.seed_fingerprint() != 0 &&
       plain_request.seed_fingerprint() != seed_fingerprint_) {

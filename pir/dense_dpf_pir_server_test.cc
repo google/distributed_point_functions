@@ -267,6 +267,52 @@ TEST_F(DenseDpfPirServerTest, HandleRequestFailsIfRequestIsEmpty) {
               StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("empty")));
 }
 
+TEST_F(DenseDpfPirServerTest, HandleRequestSucceedsAtDefaultMaxKeysPerRequest) {
+  PirRequest request;
+  for (int i = 0; i < DenseDpfPirServer::kDefaultMaxKeysPerRequest; ++i) {
+    SetupFakeRequest(i % kTestDatabaseElements, request);
+  }
+  EXPECT_CALL(*database_, InnerProductWith(::testing::SizeIs(
+                              DenseDpfPirServer::kDefaultMaxKeysPerRequest)))
+      .Times(1);
+
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse result, server_->HandleRequest(request));
+  EXPECT_EQ(result.dpf_pir_response().masked_response_size(),
+            DenseDpfPirServer::kDefaultMaxKeysPerRequest);
+}
+
+TEST_F(DenseDpfPirServerTest,
+       HandleRequestFailsWhenDefaultMaxKeysPerRequestExceeded) {
+  PirRequest request;
+  SetupFakeRequest(123, request);
+  for (int i = 1; i <= DenseDpfPirServer::kDefaultMaxKeysPerRequest; ++i) {
+    *(request.mutable_dpf_pir_request()
+          ->mutable_plain_request()
+          ->add_dpf_key()) =
+        request.dpf_pir_request().plain_request().dpf_key(0);
+  }
+  EXPECT_CALL(*database_, InnerProductWith(::testing::_)).Times(0);
+
+  EXPECT_THAT(server_->HandleRequest(request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+}
+
+TEST_F(DenseDpfPirServerTest, HandleRequestEnforcesCustomMaxKeysPerRequest) {
+  DPF_ASSERT_OK(server_->set_max_keys_per_request(2));
+
+  PirRequest request;
+  SetupFakeRequest(123, request);
+  SetupFakeRequest(456, request);
+  EXPECT_CALL(*database_, InnerProductWith(::testing::SizeIs(2))).Times(1);
+  DPF_EXPECT_OK(server_->HandleRequest(request));
+
+  SetupFakeRequest(789, request);
+  EXPECT_THAT(server_->HandleRequest(request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+}
+
 TEST_F(DenseDpfPirServerTest, HandleRequestFailsIfRequestKeyHasWrongSize) {
   PirRequest request;
   SetupFakeRequest(123, request);

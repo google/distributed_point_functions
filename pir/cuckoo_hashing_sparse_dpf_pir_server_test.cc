@@ -410,6 +410,78 @@ TEST_F(CuckooHashingSparseDpfPirServerTest,
 }
 
 TEST_F(CuckooHashingSparseDpfPirServerTest,
+       HandlePlainRequestSucceedsAtDefaultMaxKeysPerRequest) {
+  SetUpServer();
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto request_generator,
+      pir_testing::RequestGenerator::Create(
+          params_.num_buckets(),
+          CuckooHashingSparseDpfPirServer::kEncryptionContextInfo));
+  std::vector<int> indices(
+      CuckooHashingSparseDpfPirServer::kDefaultMaxKeysPerRequest, 1);
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*request.mutable_dpf_pir_request()->mutable_plain_request(),
+               std::ignore),
+      request_generator->CreateDpfPirPlainRequests(indices));
+
+  DPF_ASSERT_OK_AND_ASSIGN(PirResponse response,
+                           server_->HandleRequest(request));
+  EXPECT_EQ(response.dpf_pir_response().masked_response_size(),
+            2 * CuckooHashingSparseDpfPirServer::kDefaultMaxKeysPerRequest);
+}
+
+TEST_F(CuckooHashingSparseDpfPirServerTest,
+       HandlePlainRequestFailsWhenDefaultMaxKeysPerRequestExceeded) {
+  SetUpServer();
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto request_generator,
+      pir_testing::RequestGenerator::Create(
+          params_.num_buckets(),
+          CuckooHashingSparseDpfPirServer::kEncryptionContextInfo));
+  std::vector<int> indices(
+      CuckooHashingSparseDpfPirServer::kDefaultMaxKeysPerRequest + 1, 1);
+  PirRequest request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(*request.mutable_dpf_pir_request()->mutable_plain_request(),
+               std::ignore),
+      request_generator->CreateDpfPirPlainRequests(indices));
+
+  EXPECT_THAT(server_->HandleRequest(request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+}
+
+TEST_F(CuckooHashingSparseDpfPirServerTest,
+       HandlePlainRequestEnforcesCustomMaxKeysPerRequest) {
+  SetUpServer();
+  DPF_ASSERT_OK_AND_ASSIGN(
+      auto request_generator,
+      pir_testing::RequestGenerator::Create(
+          params_.num_buckets(),
+          CuckooHashingSparseDpfPirServer::kEncryptionContextInfo));
+  DPF_ASSERT_OK(server_->set_max_keys_per_request(2));
+
+  PirRequest allowed_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(
+          *allowed_request.mutable_dpf_pir_request()->mutable_plain_request(),
+          std::ignore),
+      request_generator->CreateDpfPirPlainRequests({1, 2}));
+  DPF_EXPECT_OK(server_->HandleRequest(allowed_request));
+
+  PirRequest excess_request;
+  DPF_ASSERT_OK_AND_ASSIGN(
+      std::tie(
+          *excess_request.mutable_dpf_pir_request()->mutable_plain_request(),
+          std::ignore),
+      request_generator->CreateDpfPirPlainRequests({1, 2, 3}));
+  EXPECT_THAT(server_->HandleRequest(excess_request),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("max_keys_per_request")));
+}
+
+TEST_F(CuckooHashingSparseDpfPirServerTest,
        GetPublicParamsReturnsParamsPassedAtConstruction) {
   SetUpServer();
 

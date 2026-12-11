@@ -74,6 +74,10 @@ namespace distributed_point_functions {
 // server is instantiated as Leader, Helper, or as plain server.
 class DpfPirServer : public PirServer {
  public:
+  // Default upper bound on the number of DPF keys permitted in a single
+  // batched PlainRequest.
+  static constexpr int kDefaultMaxKeysPerRequest = 64;
+
   // As described above, DPF PIR servers can run as three possible roles: Plain
   // servers (if deployed without Leader/Helper architecture), Leader servers,
   // or Helper servers.
@@ -111,6 +115,14 @@ class DpfPirServer : public PirServer {
   // Returns this server's role.
   inline Role role() { return role_; }
 
+  // Returns the maximum number of DPF keys allowed in a single PlainRequest.
+  inline int max_keys_per_request() const { return max_keys_per_request_; }
+
+  // Sets the maximum number of DPF keys allowed in a single PlainRequest.
+  // Must not be called concurrently with HandleRequest(). Returns
+  // INVALID_ARGUMENT if `max_keys_per_request` is not positive.
+  absl::Status set_max_keys_per_request(int max_keys_per_request);
+
   // Handles a client's request. If this is a Leader server, forward the
   // EncryptedHelperRequest to the Helper, and comptutes the Leader response
   // while waiting for a response from the Helper. If this is a Helper server,
@@ -128,9 +140,10 @@ class DpfPirServer : public PirServer {
   DpfPirServer();
 
   // Implementation of HandleRequest to be provided by the derived class. Should
-  // assume the request is a PlainRequest (and throw an error if not). Will
-  // either be called directly, or after unpacking the LeaderRequest or
-  // EncryptedHelperRequest in case of the Leader/Helper model.
+  // assume the request is a PlainRequest (and throw an error if not) and
+  // enforce `max_keys_per_request()`. Will either be called directly, or after
+  // unpacking the LeaderRequest or EncryptedHelperRequest in case of the
+  // Leader/Helper model.
   virtual absl::StatusOr<PirResponse> HandlePlainRequest(
       const PirRequest& request) const = 0;
 
@@ -171,6 +184,7 @@ class DpfPirServer : public PirServer {
 
   absl::variant<DpfPirPlain, DpfPirLeader, DpfPirHelper> role_storage_;
   Role role_;
+  int max_keys_per_request_;
 };
 
 }  // namespace distributed_point_functions

@@ -30,7 +30,17 @@
 
 namespace distributed_point_functions {
 
-DpfPirServer::DpfPirServer() : role_(Role::kPlain) {}
+DpfPirServer::DpfPirServer()
+    : role_(Role::kPlain), max_keys_per_request_(kDefaultMaxKeysPerRequest) {}
+
+absl::Status DpfPirServer::set_max_keys_per_request(int max_keys_per_request) {
+  if (max_keys_per_request <= 0) {
+    return absl::InvalidArgumentError(
+        "`max_keys_per_request` must be positive");
+  }
+  max_keys_per_request_ = max_keys_per_request;
+  return absl::OkStatus();
+}
 
 absl::Status DpfPirServer::MakeLeader(ForwardHelperRequestFn sender) {
   if (sender == nullptr) {
@@ -78,6 +88,14 @@ absl::StatusOr<PirResponse> DpfPirServer::HandleLeaderRequest(
   }
   if (!leader_request.has_encrypted_helper_request()) {
     return absl::InvalidArgumentError("`encrypted_helper_request` must be set");
+  }
+  if (leader_request.plain_request().dpf_key_size() == 0) {
+    return absl::InvalidArgumentError("`dpf_key` must not be empty");
+  }
+  if (leader_request.plain_request().dpf_key_size() > max_keys_per_request_) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`dpf_key` size (", leader_request.plain_request().dpf_key_size(),
+        ") exceeds `max_keys_per_request` (", max_keys_per_request_, ")"));
   }
 
   // Split up request into one for the wrapped server, one for the helper.
@@ -169,6 +187,17 @@ absl::StatusOr<PirResponse> DpfPirServer::HandleHelperRequest(
   if (!inner_request.ParseFromString(decrypted_request)) {
     return absl::InvalidArgumentError(
         "`request` does not encrypt a valid DpfPirRequest::HelperRequest");
+  }
+  if (!inner_request.has_plain_request()) {
+    return absl::InvalidArgumentError("`plain_request` must be set");
+  }
+  if (inner_request.plain_request().dpf_key_size() == 0) {
+    return absl::InvalidArgumentError("`dpf_key` must not be empty");
+  }
+  if (inner_request.plain_request().dpf_key_size() > max_keys_per_request_) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`dpf_key` size (", inner_request.plain_request().dpf_key_size(),
+        ") exceeds `max_keys_per_request` (", max_keys_per_request_, ")"));
   }
 
   // Pass the plain request to server_common_.
